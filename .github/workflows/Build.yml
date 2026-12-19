@@ -134,6 +134,8 @@ jobs:
             exit 1
           fi
 
+          scripts/config --file out/.config -e PSI
+
           echo "Checking Android 11-13 compatibility first"
           grep -q '^CONFIG_PSI=y$' out/.config
           grep -q '^CONFIG_ANDROID_LOW_MEMORY_KILLER=y$' out/.config
