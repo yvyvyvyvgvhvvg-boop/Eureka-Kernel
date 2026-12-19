@@ -43,6 +43,9 @@
 #include <linux/seq_file.h>
 #include <linux/compat.h>
 #include <linux/rculist.h>
+#include <linux/ktime.h>
+#include <linux/time64.h>
+#include <linux/timekeeping.h>
 
 /*
  * LOCKING:
@@ -1604,22 +1607,15 @@ static inline struct timespec ep_set_mstimeout(long ms)
  * Returns: Returns the number of ready events which have been fetched, or an
  *          error code, in case of error.
  */
-static int ep_poll(struct eventpoll *ep, struct epoll_event __user *events,
-		   int maxevents, long timeout)
+static int ep_poll_until(struct eventpoll *ep,
+			 struct epoll_event __user *events, int maxevents,
+			 ktime_t *to, u64 slack, int timed_out)
 {
-	int res = 0, eavail, timed_out = 0;
+	int res = 0, eavail;
 	unsigned long flags;
-	u64 slack = 0;
 	wait_queue_t wait;
-	ktime_t expires, *to = NULL;
 
-	if (timeout > 0) {
-		struct timespec end_time = ep_set_mstimeout(timeout);
-
-		slack = select_estimate_accuracy(&end_time);
-		to = &expires;
-		*to = timespec_to_ktime(end_time);
-	} else if (timeout == 0) {
+	if (timed_out) {
 		/*
 		 * Avoid the unnecessary trip to the wait queue loop, if the
 		 * caller specified a non blocking operation.
@@ -1682,6 +1678,76 @@ check_events:
 		goto fetch_events;
 
 	return res;
+}
+
+static int do_epoll_wait(int epfd, struct epoll_event __user *events,
+			 int maxevents, ktime_t *to, u64 slack, int timed_out)
+{
+	int error;
+	struct fd f;
+	struct eventpoll *ep;
+
+	if (maxevents <= 0 || maxevents > EP_MAX_EVENTS)
+		return -EINVAL;
+	if (!access_ok(VERIFY_WRITE, events,
+		       maxevents * sizeof(struct epoll_event)))
+		return -EFAULT;
+
+	f = fdget(epfd);
+	if (!f.file)
+		return -EBADF;
+
+	error = -EINVAL;
+	if (is_file_epoll(f.file)) {
+		ep = f.file->private_data;
+		error = ep_poll_until(ep, events, maxevents, to, slack,
+				      timed_out);
+	}
+
+	fdput(f);
+	return error;
+}
+
+static int epoll_timeout_to_ktime(int timeout, ktime_t *expires,
+				  u64 *slack, int *timed_out)
+{
+	if (timeout < 0)
+		return 0;
+	if (!timeout) {
+		*timed_out = 1;
+		return 0;
+	}
+
+	{
+		struct timespec end_time = ep_set_mstimeout(timeout);
+
+		*slack = select_estimate_accuracy(&end_time);
+		*expires = timespec_to_ktime(end_time);
+	}
+	return 1;
+}
+
+struct __kernel_timespec;
+
+struct ep_kernel_timespec {
+	s64 tv_sec;
+	s64 tv_nsec;
+};
+
+static int ep_get_timespec64(struct timespec64 *ts,
+			     const struct __kernel_timespec __user *uts)
+{
+	struct ep_kernel_timespec kts;
+
+	if (copy_from_user(&kts, uts, sizeof(kts)))
+		return -EFAULT;
+
+	ts->tv_sec = kts.tv_sec;
+	ts->tv_nsec = kts.tv_nsec;
+	if (!timespec64_valid_strict(ts))
+		return -EINVAL;
+
+	return 0;
 }
 
 /**
@@ -1977,43 +2043,14 @@ error_return:
 SYSCALL_DEFINE4(epoll_wait, int, epfd, struct epoll_event __user *, events,
 		int, maxevents, int, timeout)
 {
-	int error;
-	struct fd f;
-	struct eventpoll *ep;
+	ktime_t expires, *to = NULL;
+	u64 slack = 0;
+	int timed_out = 0;
 
-	/* The maximum number of event must be greater than zero */
-	if (maxevents <= 0 || maxevents > EP_MAX_EVENTS)
-		return -EINVAL;
+	if (epoll_timeout_to_ktime(timeout, &expires, &slack, &timed_out))
+		to = &expires;
 
-	/* Verify that the area passed by the user is writeable */
-	if (!access_ok(VERIFY_WRITE, events, maxevents * sizeof(struct epoll_event)))
-		return -EFAULT;
-
-	/* Get the "struct file *" for the eventpoll file */
-	f = fdget(epfd);
-	if (!f.file)
-		return -EBADF;
-
-	/*
-	 * We have to check that the file structure underneath the fd
-	 * the user passed to us _is_ an eventpoll file.
-	 */
-	error = -EINVAL;
-	if (!is_file_epoll(f.file))
-		goto error_fput;
-
-	/*
-	 * At this point it is safe to assume that the "private_data" contains
-	 * our own data structure.
-	 */
-	ep = f.file->private_data;
-
-	/* Time to fish for events ... */
-	error = ep_poll(ep, events, maxevents, timeout);
-
-error_fput:
-	fdput(f);
-	return error;
+	return do_epoll_wait(epfd, events, maxevents, to, slack, timed_out);
 }
 
 /*
@@ -2040,7 +2077,17 @@ SYSCALL_DEFINE6(epoll_pwait, int, epfd, struct epoll_event __user *, events,
 		set_current_blocked(&ksigmask);
 	}
 
-	error = sys_epoll_wait(epfd, events, maxevents, timeout);
+	{
+		ktime_t expires, *to = NULL;
+		u64 slack = 0;
+		int timed_out = 0;
+
+		if (epoll_timeout_to_ktime(timeout, &expires, &slack,
+					   &timed_out))
+			to = &expires;
+		error = do_epoll_wait(epfd, events, maxevents, to, slack,
+				      timed_out);
+	}
 
 	/*
 	 * If we changed the signal mask, we need to restore the original one.
@@ -2055,6 +2102,54 @@ SYSCALL_DEFINE6(epoll_pwait, int, epfd, struct epoll_event __user *, events,
 			set_restore_sigmask();
 		} else
 			set_current_blocked(&sigsaved);
+	}
+
+	return error;
+}
+
+SYSCALL_DEFINE6(epoll_pwait2, int, epfd, struct epoll_event __user *, events,
+		int, maxevents,
+		const struct __kernel_timespec __user *, timeout,
+		const sigset_t __user *, sigmask, size_t, sigsetsize)
+{
+	int error, timed_out = 0;
+	sigset_t ksigmask, sigsaved;
+	struct timespec64 ts;
+	ktime_t expires, *to = NULL;
+	u64 slack = 0;
+
+	if (timeout) {
+		error = ep_get_timespec64(&ts, timeout);
+		if (error)
+			return error;
+		if (!ts.tv_sec && !ts.tv_nsec) {
+			timed_out = 1;
+		} else {
+			expires = ktime_add_safe(ktime_get(),
+						 timespec64_to_ktime(ts));
+			to = &expires;
+		}
+	}
+
+	if (sigmask) {
+		if (sigsetsize != sizeof(sigset_t))
+			return -EINVAL;
+		if (copy_from_user(&ksigmask, sigmask, sizeof(ksigmask)))
+			return -EFAULT;
+		sigsaved = current->blocked;
+		set_current_blocked(&ksigmask);
+	}
+
+	error = do_epoll_wait(epfd, events, maxevents, to, slack, timed_out);
+
+	if (sigmask) {
+		if (error == -EINTR) {
+			memcpy(&current->saved_sigmask, &sigsaved,
+			       sizeof(sigsaved));
+			set_restore_sigmask();
+		} else {
+			set_current_blocked(&sigsaved);
+		}
 	}
 
 	return error;
@@ -2085,7 +2180,17 @@ COMPAT_SYSCALL_DEFINE6(epoll_pwait, int, epfd,
 		set_current_blocked(&ksigmask);
 	}
 
-	err = sys_epoll_wait(epfd, events, maxevents, timeout);
+	{
+		ktime_t expires, *to = NULL;
+		u64 slack = 0;
+		int timed_out = 0;
+
+		if (epoll_timeout_to_ktime(timeout, &expires, &slack,
+					   &timed_out))
+			to = &expires;
+		err = do_epoll_wait(epfd, events, maxevents, to, slack,
+				    timed_out);
+	}
 
 	/*
 	 * If we changed the signal mask, we need to restore the original one.
@@ -2100,6 +2205,59 @@ COMPAT_SYSCALL_DEFINE6(epoll_pwait, int, epfd,
 			set_restore_sigmask();
 		} else
 			set_current_blocked(&sigsaved);
+	}
+
+	return err;
+}
+
+COMPAT_SYSCALL_DEFINE6(epoll_pwait2, int, epfd,
+		       struct epoll_event __user *, events,
+		       int, maxevents,
+		       const struct __kernel_timespec __user *, timeout,
+		       const compat_sigset_t __user *, sigmask,
+		       compat_size_t, sigsetsize)
+{
+	long err;
+	compat_sigset_t csigmask;
+	sigset_t ksigmask, sigsaved;
+	struct timespec64 ts;
+	ktime_t expires, *to = NULL;
+	u64 slack = 0;
+	int timed_out = 0;
+
+	if (timeout) {
+		err = ep_get_timespec64(&ts, timeout);
+		if (err)
+			return err;
+		if (!ts.tv_sec && !ts.tv_nsec) {
+			timed_out = 1;
+		} else {
+			expires = ktime_add_safe(ktime_get(),
+						 timespec64_to_ktime(ts));
+			to = &expires;
+		}
+	}
+
+	if (sigmask) {
+		if (sigsetsize != sizeof(compat_sigset_t))
+			return -EINVAL;
+		if (copy_from_user(&csigmask, sigmask, sizeof(csigmask)))
+			return -EFAULT;
+		sigset_from_compat(&ksigmask, &csigmask);
+		sigsaved = current->blocked;
+		set_current_blocked(&ksigmask);
+	}
+
+	err = do_epoll_wait(epfd, events, maxevents, to, slack, timed_out);
+
+	if (sigmask) {
+		if (err == -EINTR) {
+			memcpy(&current->saved_sigmask, &sigsaved,
+			       sizeof(sigsaved));
+			set_restore_sigmask();
+		} else {
+			set_current_blocked(&sigsaved);
+		}
 	}
 
 	return err;

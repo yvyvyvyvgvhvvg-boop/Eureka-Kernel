@@ -51,6 +51,7 @@ struct worker {
 	 * dump for debugging - WARN, BUG, panic or sysrq.
 	 */
 	char			desc[WORKER_DESC_LEN];
+	work_func_t		last_func;
 
 	/* used only by rescuers to point to the target workqueue */
 	struct workqueue_struct	*rescue_wq;	/* I: the workqueue to rescue */
@@ -64,6 +65,16 @@ static inline struct worker *current_wq_worker(void)
 	if (in_task() && (current->flags & PF_WQ_WORKER))
 		return kthread_data(current);
 	return NULL;
+}
+
+static inline work_func_t wq_worker_last_func(struct task_struct *task)
+{
+	struct worker *worker;
+
+	if (!(task->flags & PF_WQ_WORKER))
+		return NULL;
+	worker = kthread_data(task);
+	return worker->last_func;
 }
 
 /*
