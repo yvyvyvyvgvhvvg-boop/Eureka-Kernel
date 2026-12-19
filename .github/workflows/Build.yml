@@ -38,7 +38,7 @@ jobs:
       - name: Check out the kernel source
         uses: actions/checkout@v4
         with:
-          repository: kho447522-star/Eureka-Kernel
+          repository: ${{ github.repository }}
           ref: ${{ github.event.inputs.branch }}
           submodules: recursive
           fetch-depth: 1
